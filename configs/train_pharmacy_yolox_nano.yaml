@@ -1,0 +1,58 @@
+# Reproducible Custom Pharmacy Fine-Tuning Config (YOLOX-Nano)
+# Status: PREPARED ONLY — NOT TRAINED OR EVALUATED YET.
+# Execute on a GPU machine inside an isolated .venv-train environment (PyTorch).
+
+model:
+  architecture: yolox_nano
+  license: Apache-2.0
+  pretrained_init: yolox_nano.pth
+  input_size: [416, 416]
+  num_classes: 10
+  classes:
+    - medicine_box
+    - blister_pack
+    - medicine_bottle
+    - medicine_packet
+    - shopping_bag
+    - shopping_basket
+    - product_package
+    - receipt
+    - cash_drawer
+    - visible_currency
+
+dataset:
+  format: coco
+  train_manifest: data/manifests/dataset_manifest.json
+  synthetic_ratio_max: 0.5
+  include_negatives: true
+  split:
+    train: 0.70
+    val: 0.15
+    test: 0.15
+
+augmentation:
+  mosaic: true
+  mixup: false
+  hsv_jitter: true
+  random_perspective: true
+  gaussian_blur_prob: 0.25
+  jpeg_compression_range: [45, 85]
+  random_occlusion_prob: 0.20
+
+training:
+  epochs: 120
+  batch_size: 16
+  optimizer: SGD
+  learning_rate: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  early_stopping_patience: 20
+  checkpoint_every_epochs: 10
+  seed: 42
+
+export:
+  onnx_opset: 13
+  dynamic_batch: false
+  openvino_ir: true
+  nncf_int8_calibration_samples: 200
+  register_in: models/registry.json

@@ -6,6 +6,8 @@ from pydantic import BaseModel
 
 from routers.auth import get_current_user
 from services.event_engine import event_engine, RetailEvent
+from services.product_intelligence import product_activity_engine
+from services.cash_counter_intelligence import cash_counter_engine
 from services.pos_service import (
     correlate_events_with_pos,
     generate_mock_transactions,
@@ -152,3 +154,87 @@ async def review_event(event_id: str, body: ReviewUpdate, user=Depends(get_curre
     if not ok:
         raise HTTPException(status_code=404, detail="Event not found")
     return {"event_id": event_id, "review_status": body.review_status}
+
+
+class ProductTransitionIn(BaseModel):
+    camera_id: str
+    track_id: str
+    object_label: str = "product"
+    zone_id: str
+    zone_role: str = "shelf"
+    event_type: str  # enter | exit
+    confidence: float = 0.75
+    occluded: bool = False
+    timestamp: Optional[float] = None
+
+
+class CounterOccupancyIn(BaseModel):
+    camera_id: str
+    zone_id: str
+    staff_present: bool
+    timestamp: Optional[float] = None
+
+
+class DrawerEventIn(BaseModel):
+    camera_id: str
+    zone_id: str
+    opened: bool
+    matched_transaction_id: Optional[str] = None
+    source: str = "pos_signal"
+    timestamp: Optional[float] = None
+
+
+@router.get("/intelligence/summary")
+async def intelligence_summary():
+    """Return live product activity and cash-counter engine state summary."""
+    return {
+        "product_activity": product_activity_engine.summary(),
+        "cash_counter": cash_counter_engine.summary(),
+    }
+
+
+@router.post("/product/transition")
+async def record_product_transition(body: ProductTransitionIn):
+    ev = product_activity_engine.process_zone_transition(
+        camera_id=body.camera_id,
+        track_id=body.track_id,
+        object_label=body.object_label,
+        zone_id=body.zone_id,
+        zone_role=body.zone_role,
+        event_type=body.event_type,
+        confidence=body.confidence,
+        timestamp=body.timestamp,
+        occluded=body.occluded,
+        persist=True,
+    )
+    if ev is None:
+        return {"emitted": False}
+    return {"emitted": True, "event": ev.to_dict()}
+
+
+@router.post("/cash-counter/occupancy")
+async def update_counter_occupancy(body: CounterOccupancyIn):
+    ev = cash_counter_engine.update_occupancy(
+        camera_id=body.camera_id,
+        zone_id=body.zone_id,
+        staff_present=body.staff_present,
+        timestamp=body.timestamp,
+        persist=True,
+    )
+    if ev is None:
+        return {"emitted": False}
+    return {"emitted": True, "event": ev.to_dict()}
+
+
+@router.post("/cash-counter/drawer")
+async def record_drawer_event(body: DrawerEventIn):
+    evs = cash_counter_engine.record_drawer_state(
+        camera_id=body.camera_id,
+        zone_id=body.zone_id,
+        opened=body.opened,
+        matched_transaction_id=body.matched_transaction_id,
+        timestamp=body.timestamp,
+        source=body.source,
+        persist=True,
+    )
+    return {"emitted": len(evs), "events": [e.to_dict() for e in evs]}

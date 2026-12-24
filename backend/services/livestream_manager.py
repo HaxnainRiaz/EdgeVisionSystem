@@ -26,6 +26,8 @@ from services.duckdb_client import client as db_client
 from services.metrics_collector import metrics_collector
 from services.performance_manager import performance_manager
 from services.video_capture import create_video_capture, get_capture_info
+from services.event_engine import event_engine, RetailEvent
+from services.visit_coordinator import visit_coordinator
 
 ALERTS_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -839,15 +841,66 @@ class StreamContext:
                 had_detection=len(result.boxes) > 0,
             )
 
-            # Buffer DuckDB events using UTC timestamps
+            # Buffer DuckDB events using UTC timestamps & emit structured RetailEvents
+            zone_roles = {z.zone_id: z.zone_role for z in self.engine.parsed_zones}
             for ze in result.zone_events:
                 self.zone_events_buffer.append(
                     (_utc_dt(ze["timestamp"]), ze["camera_id"], ze["zone_id"], ze["event_type"], ze["track_id"], ze["dwell_time"])
                 )
+                try:
+                    vid, assoc = visit_coordinator.resolve_visit(
+                        ze["camera_id"], ze["track_id"], timestamp=ze["timestamp"], zone_id=ze["zone_id"]
+                    )
+                    role = zone_roles.get(ze["zone_id"], "general")
+                    if role == "queue":
+                        ev_type = "queue_joined" if ze["event_type"] == "enter" else "queue_left"
+                    elif role == "counter":
+                        ev_type = "counter_occupied" if ze["event_type"] == "enter" else "counter_idle"
+                    else:
+                        ev_type = "visit_started" if ze["event_type"] == "enter" else "visit_completed"
+                    event_engine.record_event_sync(
+                        RetailEvent(
+                            event_type=ev_type,
+                            camera_id=ze["camera_id"],
+                            zone_id=ze["zone_id"],
+                            track_id=str(ze["track_id"]),
+                            visit_id=vid,
+                            timestamp=ze["timestamp"],
+                            fact_level="verified_fact",
+                            confidence=0.85,
+                            uncertainty=None if assoc != "unconfirmed" else "Ambiguous cross-camera visit link",
+                            details={"dwell_time_s": ze["dwell_time"], "zone_role": role, "visit_association": assoc},
+                        ),
+                        cooldown_seconds=2.0,
+                    )
+                except Exception as exc:
+                    print(f"[EventEngine] Live zone event error: {exc}")
+
             for le in result.line_events:
                 self.line_events_buffer.append(
                     (_utc_dt(le["timestamp"]), le["camera_id"], le["line_id"], le["direction"], le["track_id"])
                 )
+                try:
+                    vid, assoc = visit_coordinator.resolve_visit(
+                        le["camera_id"], le["track_id"], timestamp=le["timestamp"], zone_id=le["line_id"]
+                    )
+                    ev_type = "person_entered" if le["direction"] == "in" else "person_exited"
+                    event_engine.record_event_sync(
+                        RetailEvent(
+                            event_type=ev_type,
+                            camera_id=le["camera_id"],
+                            zone_id=le["line_id"],
+                            track_id=str(le["track_id"]),
+                            visit_id=vid,
+                            timestamp=le["timestamp"],
+                            fact_level="verified_fact",
+                            confidence=0.88,
+                            details={"direction": le["direction"], "visit_association": assoc},
+                        ),
+                        cooldown_seconds=1.5,
+                    )
+                except Exception as exc:
+                    print(f"[EventEngine] Live line event error: {exc}")
             for te in result.track_events:
                 self.track_events_buffer.append(
                     (_utc_dt(te["timestamp"]), te["camera_id"], te["track_id"], te["class_id"], te["x"], te["y"])
@@ -874,6 +927,29 @@ class StreamContext:
                     snap_path,
                     alert.get("timestamp", frame_ts),
                 ))
+                try:
+                    ev_type = (
+                        "restricted_zone_entry"
+                        if alert.get("type") == "restricted_area"
+                        else "system_performance_warning"
+                    )
+                    event_engine.record_event_sync(
+                        RetailEvent(
+                            event_type=ev_type,
+                            camera_id=self.camera_id,
+                            zone_id=alert.get("zone_id"),
+                            track_id=str(alert["track_id"]) if alert.get("track_id") is not None else None,
+                            timestamp=alert.get("timestamp", frame_ts),
+                            fact_level="needs_review",
+                            confidence=float(alert.get("confidence", 0.75)),
+                            evidence_path=snap_path,
+                            uncertainty="Automated alert requires human review",
+                            details={"alert_type": alert.get("type"), "message": alert.get("message")},
+                        ),
+                        cooldown_seconds=15.0,
+                    )
+                except Exception as exc:
+                    print(f"[EventEngine] Live alert event error: {exc}")
 
             # Emit SSE events
             self._emit_sse_events(result, frame_ts)

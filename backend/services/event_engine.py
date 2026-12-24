@@ -97,6 +97,49 @@ class TemporalEventEngine:
         self._last_emitted[key] = ev.timestamp
         return True
 
+    def record_event_sync(
+        self,
+        ev: RetailEvent,
+        cooldown_seconds: Optional[float] = None,
+    ) -> Optional[RetailEvent]:
+        """Thread-safe synchronous event persistence for worker threads (live & video jobs)."""
+        if not self.should_emit(ev, cooldown_seconds=cooldown_seconds):
+            return None
+
+        import sqlite3
+        from config import settings
+
+        conn = sqlite3.connect(settings.database_path, timeout=10.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """INSERT INTO retail_events (
+                    event_id, timestamp, camera_id, zone_id, track_id, visit_id,
+                    event_type, fact_level, confidence, uncertainty, evidence_path,
+                    transaction_id, review_status, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ev.event_id,
+                    ev.timestamp,
+                    ev.camera_id,
+                    ev.zone_id,
+                    ev.track_id,
+                    ev.visit_id,
+                    ev.event_type,
+                    ev.fact_level,
+                    float(ev.confidence),
+                    ev.uncertainty,
+                    ev.evidence_path,
+                    ev.transaction_id,
+                    ev.review_status,
+                    json.dumps(ev.details or {}),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return ev
+
     async def record_event(
         self,
         ev: RetailEvent,

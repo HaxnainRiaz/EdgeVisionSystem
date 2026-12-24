@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Optional
 from services.analytics_engine import AnalyticsEngine
 from services.duckdb_client import client as db_client
+from services.event_engine import event_engine, RetailEvent
 from config import settings
 
 CACHE_DIR = "data/videos"
@@ -451,6 +452,22 @@ class VideoJobQueue:
                             "event": "Zone visit",
                             "details": f"{zname}, Track {ze['track_id']}",
                         })
+                        try:
+                            event_engine.record_event_sync(
+                                RetailEvent(
+                                    event_type="visit_started",
+                                    camera_id=task_id,
+                                    zone_id=ze["zone_id"],
+                                    track_id=str(ze["track_id"]),
+                                    timestamp=start_time + float(ze["timestamp"]),
+                                    fact_level="verified_fact",
+                                    confidence=0.85,
+                                    details={"source": "uploaded_video", "video_seconds": round(float(ze["timestamp"]), 2), "zone_name": zname},
+                                ),
+                                cooldown_seconds=2.0,
+                            )
+                        except Exception:
+                            pass
                     elif ze["event_type"] == "exit":
                         dwell = float(ze["dwell_time"] or 0.0)
                         if dwell > 0:
@@ -462,6 +479,22 @@ class VideoJobQueue:
                             "event": "Dwell time",
                             "details": f"{zname}, {dwell:.0f} seconds (Track {ze['track_id']})",
                         })
+                        try:
+                            event_engine.record_event_sync(
+                                RetailEvent(
+                                    event_type="visit_completed",
+                                    camera_id=task_id,
+                                    zone_id=ze["zone_id"],
+                                    track_id=str(ze["track_id"]),
+                                    timestamp=start_time + float(ze["timestamp"]),
+                                    fact_level="verified_fact",
+                                    confidence=0.85,
+                                    details={"source": "uploaded_video", "dwell_time_s": round(dwell, 2), "zone_name": zname},
+                                ),
+                                cooldown_seconds=2.0,
+                            )
+                        except Exception:
+                            pass
 
                 for le in result.line_events:
                     dt_utc = datetime.fromtimestamp(le["timestamp"], tz=_tz.utc).replace(tzinfo=None)

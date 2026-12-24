@@ -13,8 +13,10 @@
   - `tests/test_store_monitoring.py` — 9/9 passed (line crossing, camera health monitor, performance presets, pairing lifecycle, pharmacy profile, daily reports, homography calibration, ID reassociation).
 
 ## Script Verification
-- `scripts/generate_synthetic_pharmacy.py --count 5 --seed 42` — generated 5 synthetic images and 22 COCO annotations.
-- `scripts/prepare_dataset_manifest.py` — validated all 5 images and 22 annotations, wrote deterministic `dataset_manifest.json`.
+- `scripts/generate_synthetic_pharmacy.py --count 10 --negatives 2 --seed 42` — generated 12 images (10 positive + 2 negative), 37 COCO annotations, 0 duplicates skipped.
+- `scripts/prepare_dataset_manifest.py` — validated all 12 images and 37 annotations, wrote deterministic `dataset_manifest.json`.
+- `scripts/visualize_coco_annotations.py` — rendered 6 bounding-box QA samples and wrote `dataset_quality_report.json`.
+- `scripts/run_mock_pharmacy_e2e.py` — deterministic logic scenario: **15/15 expected events, 0 false alerts, precision = 1.0, recall = 1.0, elapsed = 0.49 ms**.
 - `backend/requirements.lock.txt` — generated from `backend\.venv\Scripts\pip.exe freeze`.
 
 ## Known Limitations / Untested Areas

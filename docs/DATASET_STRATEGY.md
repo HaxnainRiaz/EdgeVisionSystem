@@ -7,11 +7,13 @@ No custom pharmacy dataset is currently included in this repository. No custom m
    - **COCO** (CC BY 4.0 annotations): `person`, `backpack`, `handbag`, `suitcase`, `bottle`, `cup`, `cell phone`.
    - **Open Images** (CC BY 4.0 / verify per image): supplementary retail bags, bottles, boxes.
    - **SKU-110K**: research-only evaluation within its licensing restrictions.
-2. **Synthetic Pharmacy & Retail Data Generation:**
-   - `scripts/generate_synthetic_pharmacy.py` creates reproducible synthetic scenes of generic medicine boxes, blister packs, shelves, counters, bags, and drawers with exact COCO-format bounding boxes.
-   - Applies CCTV-specific augmentations: brightness/contrast jitter, Gaussian blur, mild compression artifacts, perspective distortion, and partial occlusion.
-3. **Manifest & Validation:**
-   - `scripts/prepare_dataset_manifest.py` validates COCO JSON annotations, tracks dataset sources/licenses, checks image dimensions, and performs deterministic train/val/test splits.
-4. **Custom Fine-Tuning Workflow (Separate Training Env):**
-   - Use an isolated `.venv-train` with PyTorch on a GPU machine (do NOT run heavy training workloads on the i5-7300U 8 GB RAM laptop).
-   - Export fine-tuned checkpoints to ONNX, record SHA-256 in `models/registry.json`, and validate on consent-based mock pharmacy recordings before deployment.
+2. **Synthetic Pharmacy & Retail Data Generation (`scripts/generate_synthetic_pharmacy.py`):**
+   - Generates configurable counts (hundreds or thousands) across **10 classes**: `medicine_box`, `blister_pack`, `medicine_bottle`, `medicine_packet`, `shopping_bag`, `shopping_basket`, `product_package`, `receipt`, `cash_drawer`, `visible_currency`.
+   - Supports background-only **negative examples** (`--negatives`), SHA-256 duplicate removal, lighting/contrast jitter, Gaussian blur, partial occlusion, and JPEG compression artifacts.
+3. **Mock Recording Frame Extraction (`scripts/extract_frames.py`):**
+   - Extracts frames at configurable FPS from consent-based mock pharmacy recordings with `extraction_manifest.json`.
+4. **Manifest & Validation (`scripts/prepare_dataset_manifest.py`):**
+   - Validates COCO JSON annotations, tracks dataset sources/licenses, checks image dimensions/presence, and performs deterministic train/val/test splits.
+5. **Custom Fine-Tuning Workflow (`configs/train_pharmacy_yolox_nano.yaml`):**
+   - Prepared configuration for GPU execution in an isolated `.venv-train` with PyTorch (checkpointing, early stopping, CCTV augmentations, ONNX/OpenVINO/NNCF INT8 export targets).
+   - **Status:** Prepared only — NO custom model has been trained or evaluated yet.

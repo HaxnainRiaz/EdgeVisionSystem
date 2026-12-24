@@ -1,6 +1,6 @@
 <script lang="ts">
 	import * as Sidebar from '$lib/components/ui/sidebar/index.js';
-	import { Home, Radio, ScanSearch, Settings, Activity, Server, Smartphone } from '@lucide/svelte';
+	import { Home, Radio, ScanSearch, Settings, Activity, Server, Smartphone, ReceiptText } from '@lucide/svelte';
 	import Echo from '$lib/components/svg/echo.svelte';
 </script>
 
@@ -61,6 +61,16 @@
 							<a href="/analytics" {...props}>
 								<Activity />
 								<span>Historical Analytics</span>
+							</a>
+						{/snippet}
+					</Sidebar.MenuButton>
+				</Sidebar.MenuItem>
+				<Sidebar.MenuItem>
+					<Sidebar.MenuButton tooltipContent="POS & Event Intelligence">
+						{#snippet child({ props })}
+							<a href="/pos" {...props}>
+								<ReceiptText />
+								<span>POS &amp; Events</span>
 							</a>
 						{/snippet}
 					</Sidebar.MenuButton>
