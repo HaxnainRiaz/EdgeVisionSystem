@@ -53,6 +53,21 @@
 		isDeleteDialogOpen = true;
 	}
 
+	async function stopTask(task: any) {
+		try {
+			const res = await apiFetch(`/api/video/${task.id}/stop`, {
+				method: 'POST'
+			});
+			if (res.ok) {
+				history = history.map((item) =>
+					item.id === task.id ? { ...item, status: 'cancelled' } : item
+				);
+			}
+		} catch {
+			// silent
+		}
+	}
+
 	async function deleteTask() {
 		if (!taskToDelete) return;
 
@@ -106,6 +121,7 @@
 						progress={item.progress || 0}
 						thumbnail={`${API_URL}/api/video/${item.id}/thumbnail`}
 						onDelete={() => openDeleteDialog(item)}
+						onStop={() => stopTask(item)}
 					/>
 				{/each}
 			</div>

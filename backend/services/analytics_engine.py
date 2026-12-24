@@ -55,9 +55,10 @@ class ParsedZone:
     direction: str = "both"  # 'both', 'in', or 'out' (line zones only)
     capacity: int = 100 # Added for capacity alerts
     zone_role: str = "general"  # 'entrance', 'aisle', 'counter', 'queue', 'waiting_bench', 'restricted', 'shelf', 'ignored', 'general'
-    min_dwell_seconds: float = 2.0  # Minimum duration before confirming a visit (1.0s for restricted)
+    min_dwell_seconds: float = 0.0  # Immediate zone enter logging unless explicitly set higher
     queue_alert_threshold: int = 5
     queue_alert_duration: float = 180.0
+    zone_name: str = ""
     poly: Optional[np.ndarray] = None  # Absolute pixel coordinates calculated per frame
 
 
@@ -144,13 +145,13 @@ class AnalyticsEngine:
         self.calibrator = DistanceCalibrator(calibration)
         
         # Tuned ByteTrack for low-FPS CPU edge streams (~5-10 FPS):
-        # lost_track_buffer=45 (~4.5-9s occlusion tolerance), minimum_consecutive_frames=2 (avoids flicker IDs)
+        # lost_track_buffer=90 (~9-18s occlusion tolerance), lower matching threshold for smoother recovery
         self.tracker = sv.ByteTrack(
             track_activation_threshold=self.detector.conf_threshold,
-            lost_track_buffer=45,
-            minimum_matching_threshold=0.8,
+            lost_track_buffer=90,
+            minimum_matching_threshold=0.75,
             frame_rate=10,
-            minimum_consecutive_frames=2,
+            minimum_consecutive_frames=1,
         )
         
         self.track_history: dict[int, list] = {}
@@ -197,13 +198,15 @@ class AnalyticsEngine:
             if z_type == "polygon" and len(pts_rel) < 3: continue
 
             z_role = zone.get("role") or zone.get("zone_role") or "general"
-            default_dwell = 1.0 if z_role == "restricted" else 2.0
+            default_dwell = 1.0 if z_role == "restricted" else 0.0
             min_dwell = float(zone.get("min_dwell_seconds", default_dwell))
+            z_id = zone.get("id", "")
+            z_name = (zone.get("name") or zone.get("label") or z_id).strip() or z_id
                 
             self.parsed_zones.append(ParsedZone(
                 poly_rel=pts_rel,
                 color=self._parse_color(zone.get("color", "#00ff00")),
-                zone_id=zone.get("id", ""),
+                zone_id=z_id,
                 classes=self._get_class_ids(zone.get("classes", [])),
                 zone_type=z_type,
                 direction=zone.get("direction", "both"),
@@ -212,8 +215,9 @@ class AnalyticsEngine:
                 min_dwell_seconds=min_dwell,
                 queue_alert_threshold=int(zone.get("queue_alert_threshold", 5)),
                 queue_alert_duration=float(zone.get("queue_alert_duration", 180.0)),
+                zone_name=z_name,
             ))
-            self.zone_crossed_objects[zone.get("id", "")] = set()
+            self.zone_crossed_objects[z_id] = set()
 
     def reset(self):
         self.track_history.clear()
@@ -275,38 +279,91 @@ class AnalyticsEngine:
             for z_id in self.zone_crossed_objects:
                 self.zone_crossed_objects[z_id].discard(tid)
 
-    def _resolve_stable_id(self, raw_id: int, cls_idx: int, cx_norm: float, cy_norm: float, now: float) -> int:
+    @staticmethod
+    def _compute_color_hist(frame: np.ndarray, box_xyxy) -> Optional[np.ndarray]:
+        """Lightweight non-biometric HSV color histogram for occlusion reassociation."""
+        if frame is None:
+            return None
+        h, w = frame.shape[:2]
+        x1 = max(0, int(box_xyxy[0]))
+        y1 = max(0, int(box_xyxy[1]))
+        x2 = min(w, int(box_xyxy[2]))
+        y2 = min(h, int(box_xyxy[3]))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return None
+        crop = frame[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [12, 8], [0, 180, 0, 256])
+        cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
+        return hist.flatten()
+
+    def _resolve_stable_id(
+        self,
+        raw_id: int,
+        cls_idx: int,
+        cx_norm: float,
+        cy_norm: float,
+        now: float,
+        hist: Optional[np.ndarray] = None,
+        active_ids: Optional[set[int]] = None,
+    ) -> int:
         """
-        Keep stable camera-local IDs across short occlusions for stationary objects
-        (chairs, bags, furniture) without creating biometric identities.
+        Keep stable camera-local IDs across short occlusions for BOTH people
+        and objects using class + spatial proximity + non-biometric color histogram.
+        Never merges two tracks that are simultaneously visible in the same frame.
         """
-        if raw_id in self._stable_id_map:
+        active_ids = active_ids or set()
+        if raw_id in self._stable_id_map and self._stable_id_map[raw_id] not in active_ids:
             stable_id = self._stable_id_map[raw_id]
         else:
             stable_id = raw_id
-            if cls_idx in STATIONARY_CLASS_IDS:
-                best_id = None
-                best_dist = 0.08  # normalized frame distance (~8% of frame)
-                for sid, meta in self._stationary_registry.items():
-                    if meta["class_id"] != cls_idx:
-                        continue
-                    if now - meta["last_seen"] > 60.0:
-                        continue
-                    dist = float(np.hypot(cx_norm - meta["cx"], cy_norm - meta["cy"]))
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_id = sid
-                if best_id is not None:
-                    stable_id = best_id
+            is_stationary = cls_idx in STATIONARY_CLASS_IDS
+            max_age = 300.0 if is_stationary else 30.0
+            max_dist = 0.25 if is_stationary else 0.35
+
+            best_id = None
+            best_score = -1.0
+            for sid, meta in self._stationary_registry.items():
+                if sid in active_ids:
+                    continue
+                if meta["class_id"] != cls_idx:
+                    continue
+                age = now - meta["last_seen"]
+                if age > max_age:
+                    continue
+                dist = float(np.hypot(cx_norm - meta["cx"], cy_norm - meta["cy"]))
+                if dist > max_dist:
+                    continue
+
+                sim = 0.0
+                if hist is not None and meta.get("hist") is not None:
+                    sim = float(cv2.compareHist(hist, meta["hist"], cv2.HISTCMP_CORREL))
+
+                # Accept strong spatial match for stationary objects or strong color+spatial match for people/movable
+                if is_stationary:
+                    if dist <= 0.16 or sim >= 0.45:
+                        score = (1.0 - dist) + max(0.0, sim)
+                        if score > best_score:
+                            best_score = score
+                            best_id = sid
+                else:
+                    if sim >= 0.50 or (dist <= 0.18 and age <= 12.0):
+                        score = (1.0 - dist) + max(0.0, sim)
+                        if score > best_score:
+                            best_score = score
+                            best_id = sid
+
+            if best_id is not None:
+                stable_id = best_id
             self._stable_id_map[raw_id] = stable_id
 
-        if cls_idx in STATIONARY_CLASS_IDS:
-            self._stationary_registry[stable_id] = {
-                "class_id": cls_idx,
-                "cx": cx_norm,
-                "cy": cy_norm,
-                "last_seen": now,
-            }
+        self._stationary_registry[stable_id] = {
+            "class_id": cls_idx,
+            "cx": cx_norm,
+            "cy": cy_norm,
+            "last_seen": now,
+            "hist": hist,
+        }
         return stable_id
 
     def process_frame(self, frame: np.ndarray, scale: float = 1.0, current_time: Optional[float] = None) -> AnalyticsResult:
@@ -347,6 +404,7 @@ class AnalyticsEngine:
         queue_events = []
         queue_zone_ids = {z.zone_id for z in self.parsed_zones if z.zone_role == "queue"}
 
+        active_frame_ids: set[int] = set()
         if len(tracked) > 0 and tracked.tracker_id is not None:
             boxes_xyxy = tracked.xyxy
             track_ids = tracked.tracker_id
@@ -360,7 +418,11 @@ class AnalyticsEngine:
                 raw_track_id = int(track_id)
                 cx_norm = float(((box_xyxy[0] + box_xyxy[2]) / 2.0) / max(1, w))
                 cy_norm = float(((box_xyxy[1] + box_xyxy[3]) / 2.0) / max(1, h))
-                track_id = self._resolve_stable_id(raw_track_id, cls_idx, cx_norm, cy_norm, current_time)
+                hist = self._compute_color_hist(frame, box_xyxy)
+                track_id = self._resolve_stable_id(
+                    raw_track_id, cls_idx, cx_norm, cy_norm, current_time, hist=hist, active_ids=active_frame_ids
+                )
+                active_frame_ids.add(track_id)
                 self.last_seen[track_id] = current_time
                 self.object_classes[track_id] = cls_idx
 
@@ -421,7 +483,10 @@ class AnalyticsEngine:
                             continue
                         
                         if zone.zone_type == "polygon":
+                            # Prefer bottom-center (feet); fall back to body center if bottom is clipped by webcam frame
                             dist = cv2.pointPolygonTest(zone.poly, anchor, False)
+                            if dist < 0 and foot_y >= h - 8:
+                                dist = cv2.pointPolygonTest(zone.poly, (int(cx), int(cy)), False)
                             if dist >= 0:
                                 in_zone = True
                                 in_zones.append(zone.zone_id)
@@ -444,6 +509,7 @@ class AnalyticsEngine:
                                         "timestamp": current_time,
                                         "camera_id": self.camera_id,
                                         "zone_id": zone.zone_id,
+                                        "zone_name": zone.zone_name,
                                         "event_type": "enter",
                                         "track_id": track_id,
                                         "dwell_time": round(dwell, 2)
@@ -456,6 +522,7 @@ class AnalyticsEngine:
                                         queue_events.append({
                                             "event_type": "queue_join",
                                             "zone_id": zone.zone_id,
+                                            "zone_name": zone.zone_name,
                                             "track_id": track_id,
                                             "queue_length": current_zone_occupancy[zone.zone_id],
                                             "timestamp": current_time,
@@ -468,8 +535,9 @@ class AnalyticsEngine:
                                             self.restricted_alert_cooldown[cd_key] = current_time
                                             alerts.append({
                                                 "type": "restricted_area",
-                                                "message": f"Movement detected in restricted zone {zone.zone_id}",
+                                                "message": f"Movement detected in restricted zone {zone.zone_name}",
                                                 "zone_id": zone.zone_id,
+                                                "zone_name": zone.zone_name,
                                                 "track_id": track_id,
                                                 "timestamp": current_time,
                                             })
@@ -502,6 +570,7 @@ class AnalyticsEngine:
                                         "timestamp": current_time,
                                         "camera_id": self.camera_id,
                                         "line_id": zone.zone_id,
+                                        "line_name": zone.zone_name,
                                         "direction": crossed_dir,
                                         "track_id": track_id
                                     })
@@ -521,6 +590,7 @@ class AnalyticsEngine:
                             "timestamp": current_time,
                             "camera_id": self.camera_id,
                             "zone_id": z_id,
+                            "zone_name": next((pz.zone_name for pz in self.parsed_zones if pz.zone_id == z_id), z_id),
                             "event_type": "exit",
                             "track_id": track_id,
                             "dwell_time": dwell
@@ -683,7 +753,7 @@ class AnalyticsEngine:
                 cv2.line(frame, pt1, pt2, zone.color, 2, cv2.LINE_AA)
             if num_pts > 0:
                 zp = tuple(pts[0])
-                cv2.putText(frame, zone.zone_id, (zp[0] + 4, max(18, zp[1] - 6)),
+                cv2.putText(frame, zone.zone_name or zone.zone_id, (zp[0] + 4, max(18, zp[1] - 6)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, zone.color, 2, cv2.LINE_AA)
 
         for box in result.boxes:

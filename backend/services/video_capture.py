@@ -202,6 +202,10 @@ class FFmpegCapture:
             self._reader_thread = None
 
 
+# Serialize DirectShow open/release on Windows to prevent ntdll heap corruption (0xc0000374)
+_local_capture_lock = threading.Lock()
+
+
 def create_video_capture(
     source: str | int,
     enable_hw_accel: bool = True
@@ -216,17 +220,18 @@ def create_video_capture(
     if not isinstance(source, str):
         import sys
         idx = int(source)
-        if sys.platform == "win32":
-            cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-            if not cap.isOpened():
+        with _local_capture_lock:
+            if sys.platform == "win32":
+                cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+                if not cap.isOpened():
+                    cap = cv2.VideoCapture(idx)
+            else:
                 cap = cv2.VideoCapture(idx)
-        else:
-            cap = cv2.VideoCapture(idx)
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        return cap
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            return cap
 
     if (source.startswith('rtsp://') or
             source.startswith('http://') or

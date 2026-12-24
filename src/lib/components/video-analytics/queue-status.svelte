@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { apiFetch } from '$lib/api';
-	import { Loader2, Clock, Layers } from '@lucide/svelte';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import { Loader2, Clock, Layers, Square } from '@lucide/svelte';
 
 	interface QueueTask {
 		task_id: string;
@@ -16,6 +17,7 @@
 	}
 
 	let status = $state<QueueStatus | null>(null);
+	let stoppingIds = $state<Set<string>>(new Set());
 	let pollTimer: ReturnType<typeof setInterval>;
 
 	async function fetchStatus() {
@@ -26,6 +28,20 @@
 			}
 		} catch {
 			// Backend not reachable — silent
+		}
+	}
+
+	async function stopTask(taskId: string) {
+		stoppingIds = new Set([...stoppingIds, taskId]);
+		try {
+			await apiFetch(`/api/video/${taskId}/stop`, { method: 'POST' });
+			await fetchStatus();
+		} catch {
+			// silent
+		} finally {
+			const next = new Set(stoppingIds);
+			next.delete(taskId);
+			stoppingIds = next;
 		}
 	}
 
@@ -60,7 +76,7 @@
 				<div class="flex items-center gap-3 px-4 py-3">
 					<Loader2 class="h-4 w-4 shrink-0 animate-spin text-blue-400" />
 					<div class="flex min-w-0 flex-1 flex-col gap-1.5">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-2">
 							<span class="truncate text-sm font-medium">
 								{status.processing.filename}
 							</span>
@@ -75,12 +91,27 @@
 							></div>
 						</div>
 					</div>
+					<Button
+						variant="destructive"
+						size="sm"
+						class="h-7 shrink-0 gap-1.5 px-2.5 text-xs"
+						disabled={stoppingIds.has(status.processing.task_id)}
+						onclick={() => stopTask(status!.processing!.task_id)}
+					>
+						{#if stoppingIds.has(status.processing.task_id)}
+							<Loader2 class="h-3 w-3 animate-spin" />
+							Stopping...
+						{:else}
+							<Square class="h-3 w-3 fill-current" />
+							Stop
+						{/if}
+					</Button>
 				</div>
 			{/if}
 
 			<!-- Pending Tasks -->
 			{#each status.pending as task, i (task.task_id)}
-				<div class="flex items-center gap-3 px-4 py-2.5 opacity-60">
+				<div class="flex items-center gap-3 px-4 py-2.5 opacity-80">
 					<Clock class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
 					<span class="truncate text-sm text-muted-foreground">
 						{task.filename}
@@ -90,6 +121,16 @@
 					>
 						#{i + 1} in queue
 					</span>
+					<Button
+						variant="ghost"
+						size="sm"
+						class="h-7 shrink-0 gap-1 px-2 text-xs text-red-400 hover:bg-red-500/10 hover:text-red-300"
+						disabled={stoppingIds.has(task.task_id)}
+						onclick={() => stopTask(task.task_id)}
+					>
+						<Square class="h-3 w-3 fill-current" />
+						Cancel
+					</Button>
 				</div>
 			{/each}
 		</div>

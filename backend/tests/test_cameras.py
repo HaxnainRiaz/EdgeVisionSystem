@@ -51,8 +51,9 @@ def test_camera_snapshot_success():
             assert response.headers["content-type"] == "image/jpeg"
             assert response.content == dummy_encoded.tobytes()
             
-            # Verify VideoCapture was called with integer 0
-            mock_vc.assert_called_once_with(0)
+            # Verify VideoCapture was called with integer 0 (CAP_DSHOW may be passed on Windows)
+            assert mock_vc.call_count >= 1
+            assert mock_vc.call_args_list[0].args[0] == 0
             mock_cap.read.assert_called_once()
             mock_cap.release.assert_called_once()
             mock_imencode.assert_called_once()
@@ -67,7 +68,8 @@ def test_camera_snapshot_camera_not_found():
         
         assert response.status_code == 404
         assert response.json()["detail"] == "Could not open camera"
-        mock_vc.assert_called_once_with(999)
+        assert mock_vc.call_count >= 1
+        assert mock_vc.call_args_list[0].args[0] == 999
 
 def test_camera_snapshot_read_fails():
     """Test behavior when the camera is opened but frame reading fails."""
@@ -80,5 +82,6 @@ def test_camera_snapshot_read_fails():
         
         assert response.status_code == 500
         assert response.json()["detail"] == "Failed to capture frame"
-        mock_vc.assert_called_once_with(0)
+        assert mock_vc.call_count >= 1
+        assert mock_vc.call_args_list[0].args[0] == 0
         mock_cap.release.assert_called_once()

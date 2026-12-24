@@ -31,6 +31,7 @@ from routers.analytics import router as analytics_router
 from routers.models import router as models_router
 from routers.reports import router as reports_router
 from routers.pairing import router as pairing_router
+from routers.pos import router as pos_router
 from routers.auth import get_current_user
 
 from services.job_queue import job_queue
@@ -102,6 +103,7 @@ app.include_router(metrics_router)
 app.include_router(analytics_router, dependencies=authenticated)
 app.include_router(models_router, dependencies=authenticated)
 app.include_router(reports_router, dependencies=authenticated)
+app.include_router(pos_router, dependencies=authenticated)
 app.include_router(pairing_router)
 
 

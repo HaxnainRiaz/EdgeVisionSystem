@@ -11,7 +11,7 @@ echo ========================================================
 REM Safely stop only python/node processes listening on ports 8000 or 5173
 powershell -NoProfile -Command "$ports = 8000,5173; foreach ($p in $ports) { Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $proc = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -in @('python','python3','node')) { Write-Host ('Stopping old ' + $proc.ProcessName + ' (PID ' + $proc.Id + ') on port ' + $p); Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } }"
 
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul
 
 REM Ensure backend data directories exist and seed coco_classes.json
 if not exist "%ROOT_DIR%\backend\data\models" mkdir "%ROOT_DIR%\backend\data\models"
@@ -45,17 +45,17 @@ if not exist "%ROOT_DIR%\backend\.venv\Scripts\python.exe" (
 )
 
 echo [1/2] Starting FastAPI Backend on http://0.0.0.0:8000 (LAN + localhost) ...
-start "EdgeVision Backend" cmd /k "cd /d ""%ROOT_DIR%\backend"" && .venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000"
+start "EdgeVision Backend" /D "%ROOT_DIR%\backend" cmd /k ".venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000"
 
-timeout /t 3 /nobreak >nul
+ping -n 4 127.0.0.1 >nul
 
 echo [2/2] Starting SvelteKit Frontend on http://localhost:5173 ...
 if exist "%ROOT_DIR%\build\index.js" (
     echo       Using optimized production build ^(low CPU/RAM, no Vite watcher^)
-    start "EdgeVision Frontend" cmd /k "cd /d ""%ROOT_DIR%"" && set HOST=0.0.0.0&& set PORT=5173&& set ORIGIN=http://localhost:5173&& set LOCUS_API_URL=http://127.0.0.1:8000&& node build"
+    start "EdgeVision Frontend" /D "%ROOT_DIR%" cmd /k "set HOST=0.0.0.0&& set PORT=5173&& set ORIGIN=http://localhost:5173&& set LOCUS_API_URL=http://127.0.0.1:8000&& node build"
 ) else (
     echo       Production build not found; starting Vite dev server
-    start "EdgeVision Frontend" cmd /k "cd /d ""%ROOT_DIR%"" && pnpm.cmd run dev:frontend -- --host 0.0.0.0 --port 5173"
+    start "EdgeVision Frontend" /D "%ROOT_DIR%" cmd /k "pnpm.cmd run dev:frontend -- --host 0.0.0.0 --port 5173"
 )
 
 echo.

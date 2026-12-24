@@ -93,21 +93,30 @@ async def camera_snapshot(source: str):
     """Capture a single JPEG frame from a camera source for preview."""
     import cv2
     from fastapi.responses import Response
+    from services.video_capture import create_video_capture
 
     try:
         # Try as integer index first (local camera)
         src = int(source) if source.isdigit() else source
-        cap = cv2.VideoCapture(src)
-        if not cap.isOpened():
-            raise HTTPException(status_code=404, detail="Could not open camera")
+        frame = None
+        if isinstance(src, int):
+            frame = livestream_manager.get_latest_local_frame(src)
 
-        ret, frame = cap.read()
-        cap.release()
+        if frame is None:
+            cap = create_video_capture(src)
+            try:
+                if not cap.isOpened():
+                    raise HTTPException(status_code=404, detail="Could not open camera")
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    raise HTTPException(status_code=500, detail="Failed to capture frame")
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
-        if not ret:
-            raise HTTPException(status_code=500, detail="Failed to capture frame")
-
-        _, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        _, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         return Response(content=buffer.tobytes(), media_type="image/jpeg")
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid source")
@@ -117,52 +126,7 @@ async def camera_snapshot(source: str):
 async def camera_preview(source: str, request: Request):
     """MJPEG stream from a raw source URL/index for pre-creation preview."""
     src = int(source) if source.isdigit() else source
-
-    frame_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
-    loop = asyncio.get_event_loop()
-    stop_event = threading.Event()
-
-    def capture_loop():
-        import time
-        cap = cv2.VideoCapture(src)
-        if not cap.isOpened():
-            stop_event.set()
-            return
-        try:
-            while not stop_event.is_set():
-                t0 = time.time()
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                h, w = frame.shape[:2]
-                if w > 640:
-                    frame = cv2.resize(frame, (640, max(1, int(h * (640 / w)))), interpolation=cv2.INTER_AREA)
-                _, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
-                if not frame_queue.full():
-                    asyncio.run_coroutine_threadsafe(frame_queue.put(buf.tobytes()), loop)
-                sleep_s = (1.0 / 12.0) - (time.time() - t0)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-        finally:
-            cap.release()
-
-    t = threading.Thread(target=capture_loop, daemon=True)
-    t.start()
-
-    async def generate():
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    frame_bytes = await asyncio.wait_for(frame_queue.get(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    break
-                yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        finally:
-            stop_event.set()
-
-    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
+    return _raw_mjpeg_response(src, request)
 
 
 @router.get("/{camera_id}/preview-stream")
@@ -182,14 +146,40 @@ async def camera_preview_stream(camera_id: str, request: Request):
     if src is None:
         raise HTTPException(status_code=400, detail="Camera has no source configured")
     src = int(src) if isinstance(src, str) and src.isdigit() else src
+    return _raw_mjpeg_response(src, request)
 
-    frame_queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+
+def _raw_mjpeg_response(src, request: Request):
+    """Stream raw MJPEG frames, reusing _SharedLocalCapture when a local camera is already open."""
+    from services.video_capture import create_video_capture
+
+    frame_queue: asyncio.Queue = asyncio.Queue(maxsize=2)
     loop = asyncio.get_event_loop()
     stop_event = threading.Event()
 
+    def _enqueue_frame(frame):
+        h, w = frame.shape[:2]
+        if w > 640:
+            frame = cv2.resize(frame, (640, max(1, int(h * (640 / w)))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+        if ok and not frame_queue.full():
+            asyncio.run_coroutine_threadsafe(frame_queue.put(buf.tobytes()), loop)
+
     def capture_loop():
         import time
-        cap = cv2.VideoCapture(src)
+        # Prefer already-active shared local capture to avoid fighting DirectShow/MSMF
+        if isinstance(src, int) and livestream_manager.is_local_device_active(src):
+            while not stop_event.is_set():
+                t0 = time.time()
+                frame = livestream_manager.get_latest_local_frame(src)
+                if frame is not None:
+                    _enqueue_frame(frame)
+                sleep_s = (1.0 / 12.0) - (time.time() - t0)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+            return
+
+        cap = create_video_capture(src)
         if not cap.isOpened():
             stop_event.set()
             return
@@ -197,19 +187,17 @@ async def camera_preview_stream(camera_id: str, request: Request):
             while not stop_event.is_set():
                 t0 = time.time()
                 ret, frame = cap.read()
-                if not ret:
+                if not ret or frame is None:
                     break
-                h, w = frame.shape[:2]
-                if w > 640:
-                    frame = cv2.resize(frame, (640, max(1, int(h * (640 / w)))), interpolation=cv2.INTER_AREA)
-                _, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
-                if not frame_queue.full():
-                    asyncio.run_coroutine_threadsafe(frame_queue.put(buf.tobytes()), loop)
+                _enqueue_frame(frame)
                 sleep_s = (1.0 / 12.0) - (time.time() - t0)
                 if sleep_s > 0:
                     time.sleep(sleep_s)
         finally:
-            cap.release()
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     t = threading.Thread(target=capture_loop, daemon=True)
     t.start()

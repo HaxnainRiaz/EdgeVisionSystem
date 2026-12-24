@@ -2,7 +2,7 @@
 	import * as Card from '$lib/components/ui/card/index.js';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
-	import { MoreVertical, Trash2, Clock, CheckCircle2, AlertCircle } from '@lucide/svelte';
+	import { MoreVertical, Trash2, Clock, CheckCircle2, AlertCircle, Square } from '@lucide/svelte';
 	import { Badge } from '$lib/components/ui/badge/index.js';
 
 	interface Props {
@@ -15,6 +15,7 @@
 		status?: string;
 		progress?: number;
 		onDelete?: () => void;
+		onStop?: () => void;
 	}
 
 	let {
@@ -26,7 +27,8 @@
 		format,
 		status = 'completed',
 		progress = 0,
-		onDelete
+		onDelete,
+		onStop
 	}: Props = $props();
 
 	// Fallback image handling
@@ -52,9 +54,11 @@
 				? 'bg-blue-500/10 text-blue-500 hover:bg-blue-500/20'
 				: status === 'failed'
 					? 'bg-red-500/10 text-red-500 hover:bg-red-500/20'
-					: status === 'pending'
-						? 'bg-amber-500/10 text-amber-500 hover:bg-amber-500/20'
-						: 'bg-secondary text-secondary-foreground'
+					: status === 'cancelled'
+						? 'bg-zinc-500/20 text-zinc-300 hover:bg-zinc-500/30'
+						: status === 'pending'
+							? 'bg-amber-500/10 text-amber-500 hover:bg-amber-500/20'
+							: 'bg-secondary text-secondary-foreground'
 	);
 </script>
 
@@ -83,6 +87,9 @@
 					{:else if status === 'failed'}
 						<AlertCircle class="mr-1 h-3 w-3" />
 						Failed
+					{:else if status === 'cancelled'}
+						<Square class="mr-1 h-3 w-3" />
+						Stopped
 					{:else if status === 'pending'}
 						<Clock class="mr-1 h-3 w-3" />
 						Queued
@@ -133,6 +140,12 @@
 					{/snippet}
 				</DropdownMenu.Trigger>
 				<DropdownMenu.Content align="end">
+					{#if (status === 'processing' || status === 'pending') && onStop}
+						<DropdownMenu.Item class="text-amber-500 focus:text-amber-500" onclick={onStop}>
+							<Square class="mr-2 h-4 w-4 fill-current" />
+							Stop Processing
+						</DropdownMenu.Item>
+					{/if}
 					<DropdownMenu.Item class="text-destructive focus:text-destructive" onclick={onDelete}>
 						<Trash2 class="mr-2 h-4 w-4" />
 						Delete

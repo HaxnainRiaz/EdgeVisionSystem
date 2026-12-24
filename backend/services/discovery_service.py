@@ -74,28 +74,47 @@ class DiscoveryService:
             DiscoveryService._discover_v4l2(devices)
 
         # Step 2: If v4l2-ctl didn't find anything, probe with OpenCV indices
-        # This works on all platforms (macOS AVFoundation, Linux V4L2, Windows MSMF)
+        # Reuse already-active local cameras from LivestreamManager instead of
+        # opening a second VideoCapture handle (which distorts/locks Windows webcams).
         if not devices:
-            # On macOS, get friendly camera names
+            from services.livestream_manager import livestream_manager
+            from services.video_capture import create_video_capture
+
             mac_names = []
             if platform.system() == 'Darwin':
                 mac_names = DiscoveryService._get_macos_camera_names()
 
-            for i in range(10):
-                cap = cv2.VideoCapture(i)
-                if cap.isOpened():
-                    ret, _ = cap.read()
-                    cap.release()
-                    if ret:
-                        name = mac_names[len(devices)] if len(devices) < len(mac_names) else f"Camera {i}"
-                        devices.append({
-                            "name": name,
-                            "type": "local",
-                            "url": str(i),
-                            "id": f"local:{i}"
-                        })
-                else:
-                    cap.release()
+            active_indices = set(livestream_manager.get_active_local_indices())
+            max_probe = 5 if platform.system() == 'Windows' else 10
+
+            for i in range(max_probe):
+                if i in active_indices:
+                    name = mac_names[len(devices)] if len(devices) < len(mac_names) else f"Camera {i}"
+                    devices.append({
+                        "name": name,
+                        "type": "local",
+                        "url": str(i),
+                        "id": f"local:{i}"
+                    })
+                    continue
+
+                cap = create_video_capture(i)
+                try:
+                    if cap.isOpened():
+                        ret, _ = cap.read()
+                        if ret:
+                            name = mac_names[len(devices)] if len(devices) < len(mac_names) else f"Camera {i}"
+                            devices.append({
+                                "name": name,
+                                "type": "local",
+                                "url": str(i),
+                                "id": f"local:{i}"
+                            })
+                finally:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
 
         return devices
 

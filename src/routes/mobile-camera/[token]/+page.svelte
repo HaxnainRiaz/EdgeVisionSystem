@@ -126,7 +126,13 @@
 			};
 		} catch (err: any) {
 			status = 'error';
-			errorMsg = err?.message || 'Failed to start camera.';
+			if (err?.name === 'NotAllowedError') {
+				errorMsg = 'Camera permission denied. Allow camera access in your browser site settings and tap Retry.';
+			} else if (err?.name === 'NotReadableError') {
+				errorMsg = 'Camera is busy or being used by another app. Close other camera apps and retry.';
+			} else {
+				errorMsg = err?.message || 'Failed to start camera.';
+			}
 			stopCamera(false);
 		}
 	}

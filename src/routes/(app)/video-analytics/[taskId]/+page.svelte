@@ -27,7 +27,8 @@
 		SkipForward,
 		Settings,
 		Trash2,
-		Check
+		Check,
+		Square
 	} from '@lucide/svelte';
 	import { onMount, onDestroy } from 'svelte';
 
@@ -43,7 +44,8 @@
 	});
 
 	let videoSrc = $state<string | null>(null);
-	let status = $state<'loading' | 'processing' | 'ready' | 'error'>('loading');
+	let status = $state<'loading' | 'processing' | 'ready' | 'error' | 'cancelled'>('loading');
+	let isStopping = $state(false);
 	let pollInterval: NodeJS.Timeout;
 
 	// Video element ref
@@ -88,6 +90,8 @@
 				videoSrc = `${API_URL}/api/video/${taskId}/result`;
 			} else if (task.status === 'failed') {
 				status = 'error';
+			} else if (task.status === 'cancelled') {
+				status = 'cancelled';
 			} else {
 				status = 'processing';
 			}
@@ -408,6 +412,9 @@
 				} else if (data.status === 'failed') {
 					status = 'error';
 					stopPolling();
+				} else if (data.status === 'cancelled') {
+					status = 'cancelled';
+					stopPolling();
 				} else if (data.status === 'processing') {
 					status = 'processing';
 					taskProgress = data.progress || 0;
@@ -420,8 +427,24 @@
 		}
 	}
 
+	async function stopProcessing() {
+		if (isStopping) return;
+		isStopping = true;
+		try {
+			const res = await apiFetch(`/api/video/${taskId}/stop`, { method: 'POST' });
+			if (res.ok) {
+				status = 'cancelled';
+				stopPolling();
+			}
+		} catch (e) {
+			console.error('Failed to stop processing', e);
+		} finally {
+			isStopping = false;
+		}
+	}
+
 	function startPolling() {
-		if (status === 'ready' || status === 'error') return;
+		if (status === 'ready' || status === 'error' || status === 'cancelled') return;
 		checkStatus();
 		pollInterval = setInterval(checkStatus, 2000);
 	}
@@ -578,6 +601,23 @@
 			</div>
 		</div>
 		<div class="flex items-center gap-2">
+			{#if status === 'processing'}
+				<Button
+					variant="destructive"
+					size="sm"
+					class="gap-1.5"
+					disabled={isStopping}
+					onclick={stopProcessing}
+				>
+					{#if isStopping}
+						<Loader2 class="size-3.5 animate-spin" />
+						<span>Stopping...</span>
+					{:else}
+						<Square class="size-3.5 fill-current" />
+						<span>Stop Processing</span>
+					{/if}
+				</Button>
+			{/if}
 			{#if status === 'ready'}
 				<Button
 					variant="outline"
@@ -759,7 +799,29 @@
 							<p class="mt-1 text-xs text-white/40">
 								This typically takes 10–30 seconds depending on video length.
 							</p>
+							<Button
+								variant="destructive"
+								size="sm"
+								class="mt-3 gap-1.5"
+								disabled={isStopping}
+								onclick={stopProcessing}
+							>
+								{#if isStopping}
+									<Loader2 class="size-3.5 animate-spin" />
+									Stopping...
+								{:else}
+									<Square class="size-3.5 fill-current" />
+									Stop Processing
+								{/if}
+							</Button>
 						</div>
+					</div>
+				{:else if status === 'cancelled'}
+					<div
+						class="absolute inset-0 flex size-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-zinc-900 via-zinc-800 to-zinc-900"
+					>
+						<Square class="size-8 text-zinc-400/70" />
+						<p class="text-sm text-white/70">Processing stopped by user</p>
 					</div>
 				{:else if status === 'error'}
 					<div

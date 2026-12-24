@@ -174,3 +174,22 @@ def test_stationary_chair_id_reassociation():
     sid2 = engine._resolve_stable_id(raw_id=19, cls_idx=56, cx_norm=0.41, cy_norm=0.51, now=110.0)
     assert sid1 == sid2 == 7
 
+
+def test_person_id_reassociation_and_zone_name():
+    engine = AnalyticsEngine(
+        model_name="yolo11n",
+        zones=[{
+            "id": "uuid-zone-1",
+            "name": "Zone 1",
+            "type": "polygon",
+            "points": [{"x": 0.1, "y": 0.1}, {"x": 0.5, "y": 0.1}, {"x": 0.5, "y": 0.5}, {"x": 0.1, "y": 0.5}],
+        }],
+    )
+    assert engine.parsed_zones[0].zone_name == "Zone 1"
+    # Person #1 appears with identical dummy histogram, disappears for 5s, returns as raw tracker ID 15
+    hist = np.ones((96,), dtype=np.float32)
+    sid1 = engine._resolve_stable_id(raw_id=1, cls_idx=0, cx_norm=0.30, cy_norm=0.30, now=100.0, hist=hist, active_ids=set())
+    sid2 = engine._resolve_stable_id(raw_id=15, cls_idx=0, cx_norm=0.34, cy_norm=0.32, now=105.0, hist=hist, active_ids=set())
+    assert sid1 == 1
+    assert sid2 == 1
+

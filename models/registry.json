@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-24",
+  "models": [
+    {
+      "id": "yolo11n-fp32",
+      "name": "yolo11n",
+      "format": "onnx_fp32",
+      "file": "backend/data/models/yolo11n.onnx",
+      "size_bytes": 10741343,
+      "size_mb": 10.24,
+      "sha256": "7BD4763B09FFF023D23A10CD093B72912CDB5A9833D30F76E121AD4D449AA224",
+      "source": "https://github.com/kongesque/locus-vision/releases/download/models-v1/yolo11n.onnx",
+      "license": "AGPL-3.0 (Ultralytics YOLO11 pretrained weights)",
+      "classes": "COCO-80 (person, backpack, handbag, suitcase, bottle, cup, cell phone, laptop, chair, knife, scissors, etc.)",
+      "custom_pharmacy_classes_supported": false,
+      "notes": "Preferred default on x86_64 CPUs (~25% lower p50 latency than QDQ INT8 on measured host). Does NOT detect medicine boxes, blister packs, cash drawers, currency, or receipts without custom fine-tuning."
+    },
+    {
+      "id": "yolo11n-int8",
+      "name": "yolo11n",
+      "format": "onnx_int8",
+      "file": "backend/data/models/yolo11n_int8.onnx",
+      "size_bytes": 3239989,
+      "size_mb": 3.09,
+      "sha256": "9060B3B4149B5F288289051E837C91A1501134BA4521B6EC126C408FD4D17F58",
+      "source": "https://github.com/kongesque/locus-vision/releases/download/models-v1/yolo11n_int8.onnx",
+      "license": "AGPL-3.0 (Ultralytics YOLO11 pretrained weights)",
+      "classes": "COCO-80",
+      "custom_pharmacy_classes_supported": false,
+      "notes": "Compact INT8 quantized model (3.09 MB) recommended for ARM64/edge devices and memory-constrained environments."
+    }
+  ],
+  "planned_alternatives": [
+    {
+      "id": "yolox-nano-onnx",
+      "status": "planned",
+      "license": "Apache-2.0",
+      "notes": "Permissively licensed alternative suitable for custom pharmacy fine-tuning and OpenVINO INT8/NNCF quantization."
+    },
+    {
+      "id": "nanodet-plus-onnx",
+      "status": "planned",
+      "license": "Apache-2.0",
+      "notes": "Ultra-lightweight optional benchmark alternative for i5-7300U CPU-only edge deployment."
+    }
+  ]
+}

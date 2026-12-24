@@ -36,25 +36,48 @@ _peer_connections: dict[str, RTCPeerConnection] = {}
 _session_camera_map: dict[str, str] = {}
 
 
+def _is_virtual_ip(ip: str) -> bool:
+    """Heuristic for common virtual/host-only adapters to deprioritize in QR pairing."""
+    return (
+        ip.startswith("169.254.")  # APIPA link-local
+        or ip.startswith("192.168.56.")  # VirtualBox Host-Only
+        or ip.startswith("192.168.122.")  # libvirt NAT
+        or ip.startswith("192.168.137.")  # Windows ICS virtual adapter
+        or ip.startswith("172.17.")  # Docker bridge
+        or ip.startswith("172.18.")
+        or ip.startswith("172.19.")
+        or ip.startswith("172.20.")
+        or ip.startswith("172.21.")
+        or ip.startswith("172.22.")
+        or ip.startswith("172.23.")
+        or ip.startswith("172.24.")
+        or ip.startswith("172.25.")
+        or ip.startswith("172.26.")
+        or ip.startswith("172.27.")
+        or ip.startswith("172.28.")
+        or ip.startswith("172.29.")
+        or ip.startswith("172.30.")
+        or ip.startswith("172.31.")
+    )
+
+
+def _ip_priority(ip: str) -> tuple[int, str]:
+    """Lower tuple sorts first: real private Wi-Fi/LAN before virtual adapters."""
+    if _is_virtual_ip(ip):
+        return (3, ip)
+    if ip.startswith("192.168."):
+        return (0, ip)
+    if ip.startswith("10."):
+        return (1, ip)
+    if ip.startswith("172.16."):
+        return (2, ip)
+    return (4, ip)
+
+
 def detect_lan_ip() -> str:
-    """Detect the laptop's local LAN IPv4 address (never returns localhost/127.0.0.1 if LAN exists)."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        if ip and not ip.startswith("127."):
-            return ip
-    except Exception:
-        pass
-    try:
-        hostname_ip = socket.gethostbyname(socket.gethostname())
-        if hostname_ip and not hostname_ip.startswith("127."):
-            return hostname_ip
-    except Exception:
-        pass
-    return "127.0.0.1"
+    """Detect the laptop's preferred local LAN IPv4 address (filters virtual adapters)."""
+    candidates = detect_all_lan_ips()
+    return candidates[0]
 
 
 class PairingCreateRequest(BaseModel):
@@ -66,26 +89,102 @@ class PairingCreateRequest(BaseModel):
 
 
 def detect_all_lan_ips() -> list[str]:
-    """Return all candidate non-loopback IPv4 addresses (Wi-Fi/LAN preferred first)."""
-    ips: list[str] = []
-    primary = detect_lan_ip()
-    if primary and not primary.startswith("127."):
-        ips.append(primary)
+    """Return all candidate non-loopback IPv4 addresses sorted with real Wi-Fi/LAN first."""
+    ips: set[str] = set()
+    # Offline-safe UDP routing probe (no packets sent over the network)
+    for target in ("192.168.1.1", "10.0.0.1", "8.8.8.8"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.2)
+            s.connect((target, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+        except Exception:
+            pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
-            if ip and not ip.startswith("127.") and ip not in ips:
-                ips.append(ip)
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
     except Exception:
         pass
-    return ips or ["127.0.0.1"]
+    try:
+        hostname_ip = socket.gethostbyname(socket.gethostname())
+        if hostname_ip and not hostname_ip.startswith("127."):
+            ips.add(hostname_ip)
+    except Exception:
+        pass
+    ordered = sorted(ips, key=_ip_priority)
+    return ordered or ["127.0.0.1"]
+
+
+def _get_pairing_warnings(host_ip: str, use_https: bool) -> list[str]:
+    """Return actionable warnings for common mobile pairing pitfalls."""
+    warnings: list[str] = []
+    if host_ip.startswith("127."):
+        warnings.append(
+            "Detected IP is localhost (127.0.0.1). Phones cannot reach localhost — connect to Wi-Fi and select your LAN IP."
+        )
+    elif _is_virtual_ip(host_ip):
+        warnings.append(
+            f"{host_ip} looks like a virtual/host-only adapter (e.g., VirtualBox, WSL, Hyper-V, or Docker). Select your Wi-Fi/LAN IP instead."
+        )
+    if not use_https:
+        warnings.append(
+            "Mobile browsers (Android Chrome / iOS Safari) require HTTPS for camera access (getUserMedia). "
+            "Enable HTTPS with a local certificate or configure a browser insecure-origin exception for testing."
+        )
+    return warnings
 
 
 @router.get("/lan-ip")
 async def get_lan_ip(_user=Depends(get_current_user)):
-    """Return detected LAN IP and all candidate adapters for wireless mobile pairing."""
+    """Return detected LAN IP, all candidate adapters, and connectivity warnings."""
     candidates = detect_all_lan_ips()
-    return {"lan_ip": candidates[0], "candidates": candidates}
+    primary = candidates[0]
+    return {
+        "lan_ip": primary,
+        "candidates": candidates,
+        "candidate_details": [
+            {"ip": ip, "is_virtual": _is_virtual_ip(ip)} for ip in candidates
+        ],
+        "warnings": _get_pairing_warnings(primary, use_https=False),
+        "firewall_ports": [5173, 8000],
+    }
+
+
+@router.get("/diagnostics")
+async def get_pairing_diagnostics(_user=Depends(get_current_user)):
+    """Return pairing health diagnostics: LAN adapters, expired cleanup, active sessions."""
+    candidates = detect_all_lan_ips()
+    now = time.time()
+    db = await get_db()
+    try:
+        # Clean up stale pending tokens
+        await db.execute(
+            "UPDATE pairing_tokens SET status = 'expired' WHERE status = 'pending' AND expires_at < ?",
+            (now,),
+        )
+        await db.commit()
+        row = await (
+            await db.execute(
+                "SELECT status, COUNT(*) FROM pairing_tokens GROUP BY status"
+            )
+        ).fetchall()
+        counts = {r[0]: r[1] for r in row}
+    finally:
+        await db.close()
+
+    return {
+        "preferred_ip": candidates[0],
+        "candidates": [{"ip": ip, "is_virtual": _is_virtual_ip(ip)} for ip in candidates],
+        "active_webrtc_sessions": len(_peer_connections),
+        "token_counts": counts,
+        "warnings": _get_pairing_warnings(candidates[0], use_https=False),
+        "firewall_ports": [5173, 8000],
+    }
 
 
 @router.post("/create")
@@ -132,6 +231,8 @@ async def create_pairing_session(body: PairingCreateRequest, user=Depends(get_cu
         "expires_at": expires_at,
         "ttl_seconds": ttl,
         "lan_ip": host_ip,
+        "warnings": _get_pairing_warnings(host_ip, use_https=body.use_https),
+        "firewall_ports": [body.frontend_port, 8000],
     }
 
 

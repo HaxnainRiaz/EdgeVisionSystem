@@ -102,6 +102,8 @@ class VideoJobQueue:
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._current_task_id: Optional[str] = None
+        self._cancelled_tasks: set[str] = set()
+        self._cancel_lock = threading.Lock()
         self._db_path = settings.database_path
 
     # ── Lifecycle ────────────────────────────────────────────
@@ -149,6 +151,63 @@ class VideoJobQueue:
                 "processing": processing,
                 "pending": pending,
             }
+        finally:
+            conn.close()
+
+    def _is_cancelled(self, task_id: str) -> bool:
+        with self._cancel_lock:
+            return task_id in self._cancelled_tasks
+
+    def _clear_cancelled(self, task_id: str) -> None:
+        with self._cancel_lock:
+            self._cancelled_tasks.discard(task_id)
+
+    def _mark_cancelled(self, task_id: str, reason: str = "Stopped by user") -> None:
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "UPDATE video_tasks SET status = 'cancelled', error_message = ? WHERE id = ?",
+                (reason, task_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+            if self._current_task_id == task_id:
+                self._current_task_id = None
+            self._clear_cancelled(task_id)
+
+    def cancel_task(self, task_id: str) -> dict:
+        """Request stopping a currently processing or pending video task."""
+        if self._current_task_id == task_id:
+            with self._cancel_lock:
+                self._cancelled_tasks.add(task_id)
+            return {"status": "stopping", "task_id": task_id, "message": "Stop requested for active video task."}
+
+        conn = self._get_conn()
+        try:
+            row = conn.execute(
+                "SELECT id, status FROM video_tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return {"status": "not_found", "task_id": task_id}
+            if row["status"] == "pending":
+                conn.execute(
+                    "UPDATE video_tasks SET status = 'cancelled', error_message = ? WHERE id = ?",
+                    ("Stopped by user", task_id),
+                )
+                conn.commit()
+                return {"status": "cancelled", "task_id": task_id, "message": "Pending task cancelled."}
+            if row["status"] == "processing":
+                with self._cancel_lock:
+                    self._cancelled_tasks.add(task_id)
+                conn.execute(
+                    "UPDATE video_tasks SET status = 'cancelled', error_message = ? WHERE id = ?",
+                    ("Stopped by user", task_id),
+                )
+                conn.commit()
+                return {"status": "cancelled", "task_id": task_id, "message": "Task marked as stopped."}
+            return {"status": row["status"], "task_id": task_id, "message": f"Task is already {row['status']}."}
         finally:
             conn.close()
 
@@ -320,13 +379,35 @@ class VideoJobQueue:
             processed_frames = 0
             start_time = time.time()
             last_progress_update = 0
+            last_ts = 0.0
             result = None
-            
+
             zone_events_buffer = []
             line_events_buffer = []
             track_events_buffer = []
+            queue_samples_buffer = []
+
+            # Comprehensive video report accumulators
+            total_entries = 0
+            total_exits = 0
+            unique_track_ids: set[int] = set()
+            max_occupancy = 0
+            dwell_times: list[float] = []
+            max_queue_length = 0
+            restricted_area_events: list[dict] = []
+            event_log: list[dict] = []
+            heatmap_w, heatmap_h = 16, 12
+            heatmap_grid = [[0 for _ in range(heatmap_w)] for _ in range(heatmap_h)]
+            zone_name_map = {z.zone_id: (z.zone_name or z.zone_id) for z in engine.parsed_zones}
+            cam_label = task.get("name") or task.get("filename") or task_id
+            from datetime import timezone as _tz
+
+            def _fmt_vid_time(sec: float) -> str:
+                return time.strftime("%H:%M:%S", time.gmtime(max(0.0, sec)))
 
             while cap.isOpened() and self._running:
+                if self._is_cancelled(task_id):
+                    break
                 success, frame = cap.read()
                 if not success:
                     break
@@ -336,32 +417,120 @@ class VideoJobQueue:
                     continue
 
                 processed_frames += 1
-                timestamp = frame_count / fps
+                timestamp = frame_count / fps if fps > 0 else processed_frames / max(new_fps, 1)
+                last_ts = timestamp
                 result = engine.process_frame(frame, current_time=timestamp)
                 engine.draw_annotations(frame, result)
                 out.write(frame)
-                
-                # Buffer telemetry for DuckDB
+
+                # Track summary stats
+                max_occupancy = max(max_occupancy, len(result.boxes))
+                for b in result.boxes:
+                    tid = b.get("id")
+                    if tid is not None:
+                        unique_track_ids.add(int(tid))
+                    if width > 0 and height > 0:
+                        cx = (b["x"] + b["w"] / 2.0) / float(width)
+                        cy = (b["y"] + b["h"]) / float(height)
+                        gx = min(heatmap_w - 1, max(0, int(cx * heatmap_w)))
+                        gy = min(heatmap_h - 1, max(0, int(cy * heatmap_h)))
+                        heatmap_grid[gy][gx] += 1
+
+                # Buffer telemetry for DuckDB (UTC naive timestamps)
                 for ze in result.zone_events:
+                    dt_utc = datetime.fromtimestamp(ze["timestamp"], tz=_tz.utc).replace(tzinfo=None)
                     zone_events_buffer.append(
-                        (datetime.fromtimestamp(ze["timestamp"]), task_id, ze["zone_id"], ze["event_type"], ze["track_id"], ze["dwell_time"])
+                        (dt_utc, task_id, ze["zone_id"], ze["event_type"], ze["track_id"], ze["dwell_time"])
                     )
+                    zname = ze.get("zone_name") or zone_name_map.get(ze["zone_id"], ze["zone_id"])
+                    if ze["event_type"] == "enter":
+                        event_log.append({
+                            "time": _fmt_vid_time(ze["timestamp"]),
+                            "video_seconds": round(float(ze["timestamp"]), 2),
+                            "camera": cam_label,
+                            "event": "Zone visit",
+                            "details": f"{zname}, Track {ze['track_id']}",
+                        })
+                    elif ze["event_type"] == "exit":
+                        dwell = float(ze["dwell_time"] or 0.0)
+                        if dwell > 0:
+                            dwell_times.append(dwell)
+                        event_log.append({
+                            "time": _fmt_vid_time(ze["timestamp"]),
+                            "video_seconds": round(float(ze["timestamp"]), 2),
+                            "camera": cam_label,
+                            "event": "Dwell time",
+                            "details": f"{zname}, {dwell:.0f} seconds (Track {ze['track_id']})",
+                        })
+
                 for le in result.line_events:
+                    dt_utc = datetime.fromtimestamp(le["timestamp"], tz=_tz.utc).replace(tzinfo=None)
                     line_events_buffer.append(
-                        (datetime.fromtimestamp(le["timestamp"]), task_id, le["line_id"], le["direction"], le["track_id"])
+                        (dt_utc, task_id, le["line_id"], le["direction"], le["track_id"])
                     )
+                    lname = le.get("line_name") or zone_name_map.get(le["line_id"], le["line_id"])
+                    direction = le["direction"]
+                    if direction == "in":
+                        total_entries += 1
+                        ev_name = "Entry"
+                    elif direction == "out":
+                        total_exits += 1
+                        ev_name = "Exit"
+                    else:
+                        ev_name = "Line cross"
+                    event_log.append({
+                        "time": _fmt_vid_time(le["timestamp"]),
+                        "video_seconds": round(float(le["timestamp"]), 2),
+                        "camera": cam_label,
+                        "event": ev_name,
+                        "details": f"Track {le['track_id']} ({lname})",
+                    })
+
+                for qs in result.queue_samples:
+                    dt_utc = datetime.fromtimestamp(qs["timestamp"], tz=_tz.utc).replace(tzinfo=None)
+                    qlen = int(qs["queue_length"])
+                    max_queue_length = max(max_queue_length, qlen)
+                    queue_samples_buffer.append(
+                        (dt_utc, task_id, qs["zone_id"], qlen, float(qs["avg_wait_seconds"]))
+                    )
+                    zname = zone_name_map.get(qs["zone_id"], qs["zone_id"])
+                    event_log.append({
+                        "time": _fmt_vid_time(qs["timestamp"]),
+                        "video_seconds": round(float(qs["timestamp"]), 2),
+                        "camera": cam_label,
+                        "event": "Queue length",
+                        "details": f"{qlen} people ({zname})",
+                    })
+
+                for alert in result.alerts:
+                    if alert.get("type") == "restricted_area":
+                        zname = alert.get("zone_name") or zone_name_map.get(alert.get("zone_id"), alert.get("zone_id"))
+                        tid = alert.get("track_id", "?")
+                        ra = {
+                            "time": _fmt_vid_time(alert.get("timestamp", timestamp)),
+                            "video_seconds": round(float(alert.get("timestamp", timestamp)), 2),
+                            "camera": cam_label,
+                            "event": "Restricted entry",
+                            "details": f"Track {tid}, {zname}",
+                        }
+                        restricted_area_events.append(ra)
+                        event_log.append(ra)
+
                 for te in result.track_events:
+                    dt_utc = datetime.fromtimestamp(te["timestamp"], tz=_tz.utc).replace(tzinfo=None)
                     track_events_buffer.append(
-                        (datetime.fromtimestamp(te["timestamp"]), task_id, te["track_id"], te["class_id"], te["x"], te["y"])
+                        (dt_utc, task_id, te["track_id"], te["class_id"], te["x"], te["y"])
                     )
 
                 if len(track_events_buffer) > 5000:
                     db_client.insert_zone_events(zone_events_buffer)
                     db_client.insert_line_events(line_events_buffer)
                     db_client.insert_object_tracks(track_events_buffer)
+                    db_client.insert_queue_samples(queue_samples_buffer)
                     zone_events_buffer.clear()
                     line_events_buffer.clear()
                     track_events_buffer.clear()
+                    queue_samples_buffer.clear()
 
                 # Store per-frame data for JSON
                 analytical_data["frames"].append(
@@ -380,24 +549,64 @@ class VideoJobQueue:
 
             cap.release()
             out.release()
+
+            if self._is_cancelled(task_id):
+                print(f"[JobQueue] Task {task_id} stopped by user.")
+                _remove_files((raw_output_path, temp_output_path, output_path))
+                self._mark_cancelled(task_id)
+                return
+
             _make_browser_playable_mp4(raw_output_path, output_path)
             if os.path.exists(raw_output_path):
                 os.remove(raw_output_path)
-            
-            # End of video loop, flush remaining
-            # Force GC to emit exit events for active tracks at the end
-            if result:
-                engine._mode_temp = engine.mode
-                engine.mode = "live" # temporarily switch mode to force GC
-                engine._garbage_collect(timestamp + 999999)
-                engine.mode = engine._mode_temp
-                
-                # We can't easily get the newly generated zone_events since process_frame returns them.
-                # But it's fine, we can just skip final exit events to remain simple, or manually push them.
-            
+
+            # Finalize any active zone visits at end of video
+            for ze in engine.finalize_active_visits(last_ts):
+                dt_utc = datetime.fromtimestamp(ze["timestamp"], tz=_tz.utc).replace(tzinfo=None)
+                zone_events_buffer.append(
+                    (dt_utc, task_id, ze["zone_id"], ze["event_type"], ze["track_id"], ze["dwell_time"])
+                )
+                dwell = float(ze["dwell_time"] or 0.0)
+                if dwell > 0:
+                    dwell_times.append(dwell)
+                zname = zone_name_map.get(ze["zone_id"], ze["zone_id"])
+                event_log.append({
+                    "time": _fmt_vid_time(ze["timestamp"]),
+                    "video_seconds": round(float(ze["timestamp"]), 2),
+                    "camera": cam_label,
+                    "event": "Dwell time",
+                    "details": f"{zname}, {dwell:.0f} seconds (Track {ze['track_id']})",
+                })
+
             db_client.insert_zone_events(zone_events_buffer)
             db_client.insert_line_events(line_events_buffer)
             db_client.insert_object_tracks(track_events_buffer)
+            db_client.insert_queue_samples(queue_samples_buffer)
+
+            elapsed = time.time() - start_time
+            avg_dwell = round(sum(dwell_times) / len(dwell_times), 2) if dwell_times else 0.0
+            proc_fps = round(processed_frames / max(elapsed, 0.001), 2)
+
+            analytical_data["summary"] = {
+                "total_entries": total_entries,
+                "total_exits": total_exits,
+                "unique_tracks": len(unique_track_ids),
+                "max_occupancy": max_occupancy,
+                "avg_dwell_time_seconds": avg_dwell,
+                "max_queue_length": max_queue_length,
+                "restricted_area_events_count": len(restricted_area_events),
+                "processing_time_seconds": round(elapsed, 2),
+                "processing_fps": proc_fps,
+                "processed_frames": processed_frames,
+                "duration_seconds": round(duration_sec, 2),
+            }
+            analytical_data["restricted_area_events"] = restricted_area_events
+            analytical_data["heatmap"] = {
+                "width": heatmap_w,
+                "height": heatmap_h,
+                "grid": heatmap_grid,
+            }
+            analytical_data["event_log"] = event_log
 
             if not self._running:
                 print(f"[JobQueue] Task {task_id} interrupted by shutdown.")
@@ -432,6 +641,10 @@ class VideoJobQueue:
                 cap.release()
             if out is not None:
                 out.release()
+            if self._is_cancelled(task_id):
+                _remove_files((raw_output_path, temp_output_path, output_path))
+                self._mark_cancelled(task_id)
+                return
             print(f"[JobQueue] Task {task_id} failed: {e}")
             self._fail_task(task_id, str(e))
             _remove_files((raw_output_path, temp_output_path))

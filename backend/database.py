@@ -153,6 +153,51 @@ async def init_db():
                 created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS retail_events (
+                event_id        TEXT    PRIMARY KEY,
+                timestamp       REAL    NOT NULL,
+                camera_id       TEXT    NOT NULL,
+                zone_id         TEXT    NULL,
+                track_id        TEXT    NULL,
+                visit_id        TEXT    NULL,
+                event_type      TEXT    NOT NULL,
+                fact_level      TEXT    NOT NULL DEFAULT 'inferred_activity',
+                confidence      REAL    NOT NULL DEFAULT 0.0,
+                uncertainty     TEXT    NULL,
+                evidence_path   TEXT    NULL,
+                transaction_id  TEXT    NULL,
+                review_status   TEXT    NOT NULL DEFAULT 'unreviewed',
+                reviewed_by     TEXT    NULL,
+                reviewed_at     TEXT    NULL,
+                details         TEXT    NULL,
+                created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_retail_events_ts
+                ON retail_events(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_retail_events_cam_type
+                ON retail_events(camera_id, event_type, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS pos_transactions (
+                transaction_id  TEXT    PRIMARY KEY,
+                timestamp       REAL    NOT NULL,
+                register_id     TEXT    NULL,
+                camera_id       TEXT    NULL,
+                amount          REAL    NULL,
+                currency        TEXT    NOT NULL DEFAULT 'USD',
+                item_count      INTEGER NULL,
+                payment_type    TEXT    NULL,
+                drawer_opened   INTEGER NOT NULL DEFAULT 0,
+                is_refund       INTEGER NOT NULL DEFAULT 0,
+                source          TEXT    NOT NULL DEFAULT 'pos_api',
+                barcode_refs    TEXT    NULL,
+                notes           TEXT    NULL,
+                created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pos_transactions_ts
+                ON pos_transactions(timestamp DESC);
+
         """)
         await db.commit()
 

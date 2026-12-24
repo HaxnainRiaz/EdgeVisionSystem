@@ -8,6 +8,7 @@ footprint (no PyTorch required at runtime).
 
 import os
 import json
+import threading
 import time
 import numpy as np
 import cv2
@@ -116,6 +117,7 @@ class OnnxDetector:
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.names = _load_class_names()
+        self._infer_lock = threading.Lock()
 
         # Pick the best available provider: CUDA > CoreML > CPU
         providers = ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
@@ -126,7 +128,6 @@ class OnnxDetector:
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         if use_providers == ["CPUExecutionProvider"]:
             # Limit thread contention on dual-core / constrained CPUs (e.g. i5-7300U)
-            cv2.setNumThreads(1)
             cpu_threads = min(4, os.cpu_count() or 2)
             sess_options.intra_op_num_threads = cpu_threads
             sess_options.inter_op_num_threads = 1
@@ -226,7 +227,8 @@ class OnnxDetector:
         start_time = time.perf_counter()
         
         blob, ratio, _, pad_w, pad_h = self._preprocess(frame)
-        outputs = self.session.run(None, {self.input_name: blob})
+        with self._infer_lock:
+            outputs = self.session.run(None, {self.input_name: blob})
         boxes_xyxy, scores, class_ids = self._postprocess(outputs[0], ratio, pad_w, pad_h, classes)
         
         # Record inference metrics
@@ -245,7 +247,8 @@ class OnnxDetector:
         start_time = time.perf_counter()
         
         blob, ratio, _, pad_w, pad_h = self._preprocess(frame)
-        outputs = self.session.run(None, {self.input_name: blob})
+        with self._infer_lock:
+            outputs = self.session.run(None, {self.input_name: blob})
         boxes_xyxy, scores, class_ids = self._postprocess(outputs[0], ratio, pad_w, pad_h, classes)
         
         # Record inference metrics
@@ -326,6 +329,7 @@ class TFLiteDetector:
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.names = _load_class_names()
+        self._infer_lock = threading.Lock()
 
         self.interpreter = Interpreter(model_path=model_path, num_threads=4)
         self.interpreter.allocate_tensors()
@@ -444,9 +448,10 @@ class TFLiteDetector:
 
     def _run_inference(self, blob: np.ndarray) -> np.ndarray:
         """Run TFLite inference and return raw output."""
-        self.interpreter.set_tensor(self._input_index, blob)
-        self.interpreter.invoke()
-        return self.interpreter.get_tensor(self._output_index)
+        with self._infer_lock:
+            self.interpreter.set_tensor(self._input_index, blob)
+            self.interpreter.invoke()
+            return self.interpreter.get_tensor(self._output_index)
 
     def detect(self, frame: np.ndarray, classes: list[int] | None = None) -> DetectionResult:
         """Run detection only (no tracking)."""
@@ -502,6 +507,8 @@ class TFLiteDetector:
 # ── Model cache (singleton per model name) ───────────────────────
 
 _detector_cache: dict[str, OnnxDetector | TFLiteDetector] = {}
+_cache_lock = threading.Lock()
+_cv_threads_configured = False
 
 # Supported model extensions in priority order
 _MODEL_EXTENSIONS = [".onnx", ".tflite"]
@@ -511,6 +518,10 @@ def _create_detector(
     model_path: str, conf_threshold: float = 0.15
 ) -> OnnxDetector | TFLiteDetector:
     """Create the right detector class based on file extension."""
+    global _cv_threads_configured
+    if not _cv_threads_configured:
+        cv2.setNumThreads(1)
+        _cv_threads_configured = True
     if model_path.endswith(".tflite"):
         return TFLiteDetector(model_path, conf_threshold=conf_threshold)
     return OnnxDetector(model_path, conf_threshold=conf_threshold)
@@ -530,32 +541,33 @@ def get_detector(
     while new simple names like 'yolo11n' resolve through the catalog.
     """
     cache_key = f"{model_name}@{conf_threshold}" if conf_threshold is not None else model_name
-    if cache_key in _detector_cache:
-        return _detector_cache[cache_key]
-
-    ct = conf_threshold if conf_threshold is not None else 0.15
-
-    # Strategy 1: Legacy exact filename match (try each supported extension)
-    for ext in _MODEL_EXTENSIONS:
-        exact_path = os.path.join(MODELS_DIR, f"{model_name}{ext}")
-        if os.path.exists(exact_path):
-            print(f"[Detector] Loading model (legacy): {exact_path} (conf={ct})")
-            _detector_cache[cache_key] = _create_detector(exact_path, conf_threshold=ct)
+    with _cache_lock:
+        if cache_key in _detector_cache:
             return _detector_cache[cache_key]
 
-    # Strategy 2: Catalog resolution (e.g. "yolo11n" → best available format)
-    try:
-        from services.model_manager import resolve_model, load_model_catalog, detect_backends
-        catalog = load_model_catalog()
-        backends = detect_backends()
-        resolved = resolve_model(model_name, catalog, backends)
-        model_path = resolved["path"]
-        print(f"[Detector] Loading model (catalog): {model_path} "
-              f"(format={resolved['backend']}, conf={ct})")
-        _detector_cache[cache_key] = _create_detector(model_path, conf_threshold=ct)
-        return _detector_cache[cache_key]
-    except (ValueError, FileNotFoundError):
-        pass
+        ct = conf_threshold if conf_threshold is not None else 0.15
+
+        # Strategy 1: Legacy exact filename match (try each supported extension)
+        for ext in _MODEL_EXTENSIONS:
+            exact_path = os.path.join(MODELS_DIR, f"{model_name}{ext}")
+            if os.path.exists(exact_path):
+                print(f"[Detector] Loading model (legacy): {exact_path} (conf={ct})")
+                _detector_cache[cache_key] = _create_detector(exact_path, conf_threshold=ct)
+                return _detector_cache[cache_key]
+
+        # Strategy 2: Catalog resolution (e.g. "yolo11n" → best available format)
+        try:
+            from services.model_manager import resolve_model, load_model_catalog, detect_backends
+            catalog = load_model_catalog()
+            backends = detect_backends()
+            resolved = resolve_model(model_name, catalog, backends)
+            model_path = resolved["path"]
+            print(f"[Detector] Loading model (catalog): {model_path} "
+                  f"(format={resolved['backend']}, conf={ct})")
+            _detector_cache[cache_key] = _create_detector(model_path, conf_threshold=ct)
+            return _detector_cache[cache_key]
+        except (ValueError, FileNotFoundError):
+            pass
 
     # Nothing found
     raise FileNotFoundError(

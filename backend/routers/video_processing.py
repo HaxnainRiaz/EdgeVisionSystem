@@ -132,6 +132,59 @@ async def get_data(task_id: str):
     return JSONResponse({"detail": "Raw data not found"}, status_code=404)
 
 
+@router.get("/{task_id}/report")
+async def get_video_report(task_id: str, format: str = "json"):
+    """Download structured video analysis report as JSON or CSV."""
+    import csv
+    import io
+    from fastapi.responses import StreamingResponse
+
+    data_path = os.path.join(CACHE_DIR, f"data_{task_id}.json")
+    if not os.path.exists(data_path):
+        raise HTTPException(status_code=404, detail="Report data not found")
+
+    with open(data_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    summary = data.get("summary") or {}
+    event_log = data.get("event_log") or []
+    report = {
+        "task_id": task_id,
+        "filename": data.get("filename"),
+        "model_name": data.get("model_name"),
+        "summary": summary,
+        "restricted_area_events": data.get("restricted_area_events") or [],
+        "heatmap": data.get("heatmap"),
+        "event_log": event_log,
+    }
+
+    if format.lower() == "csv":
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Section", "Field / Time", "Camera / Value", "Event", "Details"])
+        for k, v in summary.items():
+            writer.writerow(["summary", k, v, "", ""])
+        for ev in event_log:
+            writer.writerow(["event", ev.get("time", ""), ev.get("camera", ""), ev.get("event", ""), ev.get("details", "")])
+        out.seek(0)
+        return StreamingResponse(
+            iter([out.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=video_report_{task_id}.csv"},
+        )
+
+    return JSONResponse(report)
+
+
+@router.post("/{task_id}/stop")
+async def stop_task(task_id: str):
+    """Stop processing a running or queued video analysis task."""
+    result = job_queue.cancel_task(task_id)
+    if result.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Task not found")
+    return JSONResponse(result)
+
+
 @router.delete("/{task_id}")
 async def delete_task(task_id: str):
     """Delete a task and its associated files."""

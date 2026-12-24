@@ -8,6 +8,8 @@
 
 	let cameraName = $state('Mobile Store Camera');
 	let lanIp = $state('');
+	let candidateDetails = $state<{ ip: string; is_virtual: boolean }[]>([]);
+	let warnings = $state<string[]>([]);
 	let useHttps = $state(false);
 	let loading = $state(false);
 	let copied = $state(false);
@@ -32,7 +34,11 @@
 			]);
 			if (ipRes.ok) {
 				const d = await ipRes.json();
-				lanIp = d.lan_ip || '';
+				candidateDetails = d.candidate_details || (d.candidates || []).map((ip: string) => ({ ip, is_virtual: false }));
+				if (!lanIp) {
+					lanIp = d.lan_ip || '';
+				}
+				warnings = d.warnings || [];
 			}
 			if (sessRes.ok) {
 				const d = await sessRes.json();
@@ -124,11 +130,34 @@
 				<div class="space-y-1.5">
 					<label for="lan-ip" class="text-xs font-medium">Laptop LAN IP (for Phone)</label>
 					<Input id="lan-ip" bind:value={lanIp} placeholder="192.168.1.x" />
+					{#if candidateDetails.length > 0}
+						<div class="flex flex-wrap gap-1.5 pt-1">
+							{#each candidateDetails as c (c.ip)}
+								<button
+									type="button"
+									onclick={() => (lanIp = c.ip)}
+									class="rounded border px-2 py-0.5 text-[11px] transition-colors {lanIp === c.ip
+										? 'border-primary bg-primary/10 text-primary font-medium'
+										: 'border-border text-muted-foreground hover:bg-muted'}"
+								>
+									{c.ip}{c.is_virtual ? ' (virtual)' : ''}
+								</button>
+							{/each}
+						</div>
+					{/if}
 				</div>
 				<label class="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
 					<input type="checkbox" bind:checked={useHttps} />
 					Use HTTPS URL (recommended for iOS/Android camera permissions)
 				</label>
+				{#if warnings.length > 0}
+					<div class="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-700 dark:text-amber-300">
+						{#each warnings as w}
+							<p>{w}</p>
+						{/each}
+						<p class="opacity-80">Ensure Windows Firewall allows inbound TCP ports 5173 and 8000 on Private Wi-Fi.</p>
+					</div>
+				{/if}
 				<Button onclick={generateQR} disabled={loading} class="w-full">
 					<RefreshCw class="mr-2 size-4" />
 					{loading ? 'Generating...' : activePairing ? 'Regenerate QR Code' : 'Generate QR Code'}
